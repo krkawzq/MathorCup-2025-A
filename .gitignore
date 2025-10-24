@@ -1,0 +1,14 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+
+competition/2025年MathorCup大数据挑战赛-赛道A初赛/数据集3713
+raw/*
