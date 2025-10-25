@@ -1,8 +1,13 @@
-path: .
+# Root path is the directory containing the `images/` and `labels/` folders.
+path: ./data
 
 train: images/train
 val: images/test
-
+# Uncomment if you have a separate test split; Ultralytics will ignore missing entries.
+# test: images/test
 
 names:
-  0: class_name_placeholder
+  0: dent
+  1: hole
+  2: rusty
+  
