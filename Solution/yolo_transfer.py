@@ -22,8 +22,9 @@ Example:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 from pathlib import Path
-from typing import Dict, Iterable, Optional
+from typing import Callable, Dict, Iterable, Optional
 
 import torch
 from ultralytics import YOLO
@@ -40,12 +41,19 @@ class HeadConfig:
     """Configuration for a detection head tied to a specific label space."""
 
     num_classes: int
+    # Ultralytics YOLOv11 is anchor-free; this field is kept for API compatibility.
     anchors: Optional[Iterable[Iterable[float]]] = None
 
 
 def load_pretrained_detector(weights: str | Path = "yolo11n.pt") -> YOLO:
     """Loads a pretrained YOLOv11 detector using Ultralytics."""
     return YOLO(str(weights))
+
+
+def _fmt_float(value: Optional[float]) -> str:
+    if isinstance(value, (float, int)):
+        return f"{value:.4f}"
+    return "nan"
 
 
 def _assert_detection_model(model: YOLO) -> DetectionModel:
@@ -57,7 +65,6 @@ def _assert_detection_model(model: YOLO) -> DetectionModel:
 
 def rebuild_detection_head(model: YOLO, head_cfg: HeadConfig) -> None:
     """Recreates the detection head for a new label space while keeping backbone weights."""
-
     core = _assert_detection_model(model)
     layers = core.model
     head = layers[-1]
@@ -65,24 +72,48 @@ def rebuild_detection_head(model: YOLO, head_cfg: HeadConfig) -> None:
     if Detect is None or not isinstance(head, Detect):
         raise TypeError("YOLO head is not an instance of ultralytics.nn.modules.Detect; cannot rebuild automatically.")
 
-    anchors_match = False
-    if head_cfg.anchors is None:
-        anchors_match = True
-    elif isinstance(head.anchors, torch.Tensor):
-        anchors_match = torch.allclose(head.anchors, torch.as_tensor(head_cfg.anchors, dtype=head.anchors.dtype, device=head.anchors.device))
+    channels = list(_extract_head_channels(head))
 
-    if head.nc == head_cfg.num_classes and anchors_match:
-        head.initialize_biases()  # ensure logits start near zero for new rounds
+    # 类别数与（可选）锚框都一致：只重置 bias，直接复用原头
+    if getattr(head, "nc", None) == head_cfg.num_classes:
+        _init_head_biases(head)
         return
 
-    if head_cfg.anchors is not None and isinstance(head.anchors, torch.Tensor):
-        anchors = torch.as_tensor(head_cfg.anchors, dtype=head.anchors.dtype, device=head.anchors.device)
-    else:
-        anchors = head.anchors
-    new_head = Detect(nc=head_cfg.num_classes, ch=head.ch, anchors=anchors, stride=head.stride)
+    detect_kwargs: Dict[str, object] = {"nc": head_cfg.num_classes, "ch": channels}
+    for attr in ("stride", "inplace", "dfl", "reg_max"):
+        value = getattr(head, attr, None)
+        if value is None:
+            continue
+        if isinstance(value, torch.Tensor):
+            value = value.tolist()
+        detect_kwargs[attr] = value
+
+    detect_sig = inspect.signature(Detect.__init__)
+    allowed_keys = {name for name in detect_sig.parameters if name != "self"}
+    filtered_kwargs = {k: v for k, v in detect_kwargs.items() if k in allowed_keys}
+
+    new_head = Detect(**filtered_kwargs)
     new_head.to(next(core.parameters()).device)
-    new_head.initialize_biases()
+    if hasattr(head, "stride"):
+        stride_value = getattr(head, "stride")
+        if isinstance(stride_value, torch.Tensor):
+            new_head.stride = stride_value.clone()
+        elif stride_value is not None:
+            new_head.stride = torch.as_tensor(stride_value, dtype=torch.float32, device=new_head.stride.device)
+    _init_head_biases(new_head)
     layers[-1] = new_head
+
+    # 同步类别元数据，确保 Ultralytics 的训练/导出流程识别新类别数
+    existing_names = getattr(core, "names", None)
+    if isinstance(existing_names, dict) and existing_names:
+        base_names = list(existing_names.values())
+        new_names = {
+            idx: (base_names[idx] if idx < len(base_names) else f"class_{idx}")
+            for idx in range(head_cfg.num_classes)
+        }
+    else:
+        new_names = {idx: f"class_{idx}" for idx in range(head_cfg.num_classes)}
+    core.names = new_names
 
 
 def freeze_backbone_layers(model: YOLO, train_head_only: bool = True) -> None:
@@ -125,9 +156,43 @@ def train_head_only(
     epochs: int = 50,
     lr0: float = 1e-3,
     device: Optional[str] = None,
+    stream: bool = False,
+    progress_printer: Optional[Callable[[Dict[str, float]], None]] = None,
     **kwargs,
 ) -> Dict[str, float]:
     """Runs Ultralytics' training loop with the current gradient configuration."""
 
     device_arg = device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
+    if stream:
+        print("Ultralytics v8.3+ does not support streaming metrics via model.train(..., stream=True). Logs will be printed by the trainer.")
     return model.train(data=str(data_yaml), epochs=epochs, lr0=lr0, device=device_arg, **kwargs)
+
+
+def _extract_head_channels(head: Detect) -> Iterable[int]:
+    ch = getattr(head, "ch", None)
+    if isinstance(ch, (list, tuple)) and ch:
+        return list(map(int, ch))
+
+    cv2_blocks = getattr(head, "cv2", None)
+    if cv2_blocks is None:
+        raise AttributeError("Cannot infer channels: `Detect` head lacks `ch` and `cv2` attributes.")
+
+    channels: list[int] = []
+    for block in cv2_blocks:
+        input_channels: Optional[int] = None
+        for submodule in block.modules():
+            if isinstance(submodule, torch.nn.Conv2d):
+                input_channels = int(submodule.in_channels)
+                break
+        if input_channels is None:
+            raise AttributeError("Cannot infer channels: no Conv2d layer found inside a `cv2` block.")
+        channels.append(input_channels)
+    return channels
+
+
+
+def _init_head_biases(head: Detect) -> None:
+    if hasattr(head, "initialize_biases"):
+        head.initialize_biases()
+    elif hasattr(head, "bias_init"):
+        head.bias_init()
