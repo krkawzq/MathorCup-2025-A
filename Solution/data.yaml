@@ -1,1 +1,8 @@
+path: .
 
+train: images/train
+val: images/test
+
+
+names:
+  0: class_name_placeholder
