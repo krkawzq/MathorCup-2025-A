@@ -1,5 +1,5 @@
 # Root path is the directory containing the `images/` and `labels/` folders.
-path: ./data
+path: .
 
 train: images/train
 val: images/test
@@ -7,7 +7,4 @@ val: images/test
 # test: images/test
 
 names:
-  0: dent
-  1: hole
-  2: rusty
-  
+  0: class_name_placeholder
