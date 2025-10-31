@@ -17,3 +17,5 @@ raw/*
 uv.lock
 
 data/*
+
+datasets/*
